@@ -1,0 +1,80 @@
+name: AVFoundation writable BGRA staging GC
+on:
+  push:
+    branches: ['staging/30177-writable-buffer']
+    paths: ['.github/workflows/avfoundation-writable-gc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: writable
+      - uses: actions/checkout@v4
+        with:
+          ref: 9137b4b5e66d14134ffaee38aafdbbe7664f484b
+          path: readonly
+      - uses: actions/checkout@v4
+        with:
+          ref: 99eb7ceb8896ed5f5cdf2e9f9cf52132a2a8d5a0
+          path: base
+      - name: Build identical Release configurations
+        run: |
+          set -euo pipefail
+          uname -m; sw_vers
+          for variant in writable readonly base; do
+            git -C "$variant" rev-parse HEAD
+            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST=core,imgproc,videoio -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF
+            cmake --build "/tmp/ocv-${variant}" --config Release -j 3
+            clang++ -std=c++17 -O3 -I"$variant/include" -I"/tmp/ocv-${variant}" -I"$variant/modules/core/include" -I"$variant/modules/imgproc/include" -I"$variant/modules/videoio/include" writable/tools/research/avfoundation_30177_writable.cpp -L"/tmp/ocv-${variant}/lib" -lopencv_videoio -lopencv_imgproc -lopencv_core -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-rpath,"/tmp/ocv-${variant}/lib" -o "/tmp/benchmark-${variant}"
+          done
+      - name: Native decoder fixtures
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v h264_videotoolbox -pix_fmt yuv420p /tmp/h264.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v mjpeg -q:v 3 /tmp/mjpeg.mov
+          for angle in 0 90 180 270; do
+            ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i /tmp/h264.mp4 -map 0:v:0 -c copy "/tmp/rotation-${angle}.mp4"
+          done
+      - name: Native write isolation and rotation
+        run: |
+          set -euo pipefail
+          for file in /tmp/h264.mp4 /tmp/mjpeg.mov; do
+            /tmp/benchmark-writable "$file" writable
+          done
+          for angle in 0 90 180 270; do
+            /tmp/benchmark-writable "/tmp/rotation-${angle}.mp4" rotation | tee "/tmp/rotation-${angle}.log"
+          done
+          test "$(sort -u /tmp/rotation-*.log | grep -c '^rotation=')" = 4
+      - name: Same-runner 1080p and 4K benchmarks
+        run: |
+          set -euo pipefail
+          for size in 1920x1080 3840x2160; do
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v h264_videotoolbox -b:v 25M -pix_fmt yuv420p "/tmp/$size.mp4"
+            for trial in 1 2 3 4; do
+              if (( trial % 2 == 1 )); then order='base readonly writable'; else order='writable readonly base'; fi
+              for variant in $order; do
+                echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgr"
+                "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgr-only
+                if [ "$variant" != base ]; then
+                  echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgra"
+                  "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgra-only
+                fi
+              done
+            done | tee "/tmp/perf-$size.txt"
+          done
+      - name: Summarize evidence
+        if: always()
+        run: |
+          for f in /tmp/rotation-*.log /tmp/perf-*.txt; do
+            if test -f "$f"; then
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
