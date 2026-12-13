@@ -8,68 +8,63 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 100
     steps:
-      - name: Checkout benchmark harness and fixed source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: research/repeated-retrieve-review-validation
-          path: fixed
-      - name: Checkout original source before reviewer fix
-        uses: actions/checkout@v4
+          ref: ci/30177-review-validation
+          path: harness
+      - uses: actions/checkout@v4
         with:
-          ref: perf/avfoundation-bgra-zero-copy
-          path: before
-      - name: Environment and source identity
+          ref: 99eb7ceb8896ed5f5cdf2e9f9cf52132a2a8d5a0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          ref: 9137b4b5e66d14134ffaee38aafdbbe7664f484b
+          path: candidate
+      - name: Build exact revisions and benchmark harness
         run: |
-          uname -m
-          sw_vers
-          git -C before rev-parse HEAD
-          git -C fixed rev-parse HEAD
-      - name: Build both revisions with identical release flags
-        run: |
-          for variant in before fixed; do
-            cmake -S "$variant" -B "/tmp/ocv-${variant}" \
-              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-              -DBUILD_LIST=core,imgproc,videoio \
-              -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF \
-              -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF \
-              -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF \
-              -DWITH_OPENCL=OFF -DWITH_IPP=OFF
+          set -euo pipefail
+          uname -m; sw_vers
+          for variant in base candidate; do
+            git -C "$variant" rev-parse HEAD
+            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST=core,imgproc,videoio -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF
             cmake --build "/tmp/ocv-${variant}" --config Release -j 3
-            clang++ -std=c++17 -O3 \
-              -I"$GITHUB_WORKSPACE/${variant}/include" \
-              -I"/tmp/ocv-${variant}" \
-              -I"$GITHUB_WORKSPACE/${variant}/modules/core/include" \
-              -I"$GITHUB_WORKSPACE/${variant}/modules/imgproc/include" \
-              -I"$GITHUB_WORKSPACE/${variant}/modules/videoio/include" \
-              fixed/tools/research/opencv_apple_n1_grab_retrieve_split.cpp \
-              -L"/tmp/ocv-${variant}/lib" \
-              -lopencv_videoio -lopencv_imgproc -lopencv_core \
-              -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-              -Wl,-rpath,"/tmp/ocv-${variant}/lib" \
-              -o "/tmp/benchmark-${variant}"
+            clang++ -std=c++17 -O3 -I"$variant/include" -I"/tmp/ocv-${variant}" -I"$variant/modules/core/include" -I"$variant/modules/imgproc/include" -I"$variant/modules/videoio/include" harness/tools/research/avfoundation_30177_review.cpp -L"/tmp/ocv-${variant}/lib" -lopencv_videoio -lopencv_imgproc -lopencv_core -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-rpath,"/tmp/ocv-${variant}/lib" -o "/tmp/benchmark-${variant}"
           done
-      - name: Generate same 4K 25-second H264 input
+      - name: Generate asymmetric video and metadata rotation fixtures
         run: |
-          brew install ffmpeg
-          ffmpeg -hide_banner -loglevel error -y \
-            -f lavfi -i testsrc2=size=3840x2160:rate=30 \
-            -t 25 -c:v h264_videotoolbox -b:v 25M \
-            -pix_fmt yuv420p /tmp/n1-comparison.mp4
-      - name: Controlled alternated 4K comparisons
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v h264_videotoolbox -pix_fmt yuv420p /tmp/rotation-source.mp4
+          for angle in 0 90 180 270; do
+            ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i /tmp/rotation-source.mp4 -map 0:v:0 -c copy "/tmp/rotation-${angle}.mp4"
+            ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of json "/tmp/rotation-${angle}.mp4"
+          done
+      - name: Run metadata rotation regression
         run: |
-          set -o pipefail
+          set -euo pipefail
+          for angle in 0 90 180 270; do
+            if [ "$angle" = 0 ] || [ "$angle" = 180 ]; then expected="$angle"; elif [ "$angle" = 90 ]; then expected='(90|270)'; else expected='(90|270)'; fi
+            /tmp/benchmark-candidate "/tmp/rotation-${angle}.mp4" rotation | tee "/tmp/rotation-${angle}.log"
+            grep -E "rotation=${expected} PASS" "/tmp/rotation-${angle}.log"
+          done
+          test "$(sort -u /tmp/rotation-*.log | grep -c '^rotation=')" = 4
+      - name: Generate identical 4K 25-second H264 input
+        run: ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=3840x2160:rate=30 -t 25 -c:v h264_videotoolbox -b:v 25M -pix_fmt yuv420p /tmp/compare.mp4
+      - name: Compare base and candidate BGR on same runner
+        run: |
+          set -euo pipefail
           for trial in 1 2 3 4; do
-            if (( trial % 2 == 1 )); then order="before fixed"; mode="bgr-first"; else order="fixed before"; mode="bgra-first"; fi
+            if (( trial % 2 == 1 )); then order='base candidate'; else order='candidate base'; fi
             for variant in $order; do
-              echo "TRIAL=${trial} VARIANT=${variant} ORDER=${mode}"
-              "/tmp/benchmark-${variant}" /tmp/n1-comparison.mp4 "$mode"
+              echo "TRIAL=$trial VARIANT=$variant"
+              "/tmp/benchmark-${variant}" /tmp/compare.mp4 bgr-only
             done
-          done | tee /tmp/comparison-results.txt
-      - name: Copy evidence to run summary
+          done | tee /tmp/bgr-comparison.txt
+          /tmp/benchmark-candidate /tmp/compare.mp4 bgra-only | tee /tmp/bgra-comparison.txt
+      - name: Summarize evidence
         if: always()
         run: |
-          echo '## N1 4K comparison: original vs reviewer fix' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Four alternating trials, 60 warmup + 500 measured frames per mode and trial. Exact same generated input and hosted runner.' >> "$GITHUB_STEP_SUMMARY"
-          echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-          if test -f /tmp/comparison-results.txt; then grep -E 'TRIAL=|^\\{' /tmp/comparison-results.txt >> "$GITHUB_STEP_SUMMARY"; fi
-          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          echo '## Base vs candidate, BGR and BGRA rotation' >> "$GITHUB_STEP_SUMMARY"
+          for f in /tmp/rotation-*.log /tmp/bgr-comparison.txt /tmp/bgra-comparison.txt; do
+            if test -f "$f"; then echo '~~~text' >> "$GITHUB_STEP_SUMMARY"; cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo '~~~' >> "$GITHUB_STEP_SUMMARY"; fi
+          done
