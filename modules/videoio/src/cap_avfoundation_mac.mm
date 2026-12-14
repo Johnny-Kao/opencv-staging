@@ -57,14 +57,15 @@
 
 class CVPixelBufferMatAllocator final : public cv::MatAllocator {
 public:
-    cv::UMatData* allocate(int, const int*, int, void*, size_t*, cv::AccessFlag, cv::UMatUsageFlags) const CV_OVERRIDE
+    cv::UMatData* allocate(int dims, const int* sizes, int type, void* data, size_t* step,
+                           cv::AccessFlag flags, cv::UMatUsageFlags usageFlags) const CV_OVERRIDE
     {
-        CV_Error(cv::Error::StsNotImplemented, "CVPixelBuffer allocator does not allocate");
+        return cv::Mat::getStdAllocator()->allocate(dims, sizes, type, data, step, flags, usageFlags);
     }
 
-    bool allocate(cv::UMatData*, cv::AccessFlag, cv::UMatUsageFlags) const CV_OVERRIDE
+    bool allocate(cv::UMatData* u, cv::AccessFlag flags, cv::UMatUsageFlags usageFlags) const CV_OVERRIDE
     {
-        return false;
+        return cv::Mat::getStdAllocator()->allocate(u, flags, usageFlags);
     }
 
     void deallocate(cv::UMatData* u) const CV_OVERRIDE
