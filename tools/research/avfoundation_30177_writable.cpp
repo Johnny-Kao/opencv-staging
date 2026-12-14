@@ -1,4 +1,5 @@
 #include <opencv2/core.hpp>
+#include <opencv2/core/ocl.hpp>
 #include <opencv2/videoio.hpp>
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -72,7 +74,6 @@ static RunResult run_mode(const std::string& path, bool bgra, int warmup, int me
     for (int i = 0; i < warmup; ++i) {
         if (!cap.grab()) return r;
         if (!cap.retrieve(frame) || frame.empty()) return r;
-        frame.release();
     }
 
     std::vector<double> grab_us;
@@ -106,7 +107,7 @@ static RunResult run_mode(const std::string& path, bool bgra, int warmup, int me
         pair_us.push_back(std::chrono::duration<double, std::micro>(pair_end - pair_start).count());
 
         const int logical_index = warmup + i;
-        if (i == 30) {
+        if (bgra && i == 30) {
             held = frame;
             held_sum = sample(held, logical_index);
             held_index = logical_index;
@@ -119,7 +120,6 @@ static RunResult run_mode(const std::string& path, bool bgra, int warmup, int me
                       (r.checksum << 6) + (r.checksum >> 2);
         r.type = frame.type();
         ++r.frames;
-        frame.release();
     }
 
     r.grab = summarize(grab_us);
@@ -159,6 +159,80 @@ int main(int argc, char** argv) {
 
     const std::string path = argv[1];
     const std::string order = argv[2];
+    if (order == "contract") {
+        cv::VideoCapture cap(path, cv::CAP_AVFOUNDATION);
+        CV_Assert(cap.isOpened());
+        CV_Assert(cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('B','G','R','A')));
+        CV_Assert(cap.set(cv::CAP_PROP_ORIENTATION_AUTO, false));
+        cv::Mat frame, alias;
+        CV_Assert(cap.read(frame) && frame.type() == CV_8UC4);
+        const cv::Mat snapshot = frame.clone();
+        cv::Mat preallocated(frame.size(), frame.type());
+        unsigned char* address = preallocated.data;
+        CV_Assert(cap.retrieve(preallocated));
+        CV_Assert(preallocated.data == address && "caller-owned Mat must retain storage");
+        CV_Assert(cv::norm(snapshot, preallocated, cv::NORM_INF) == 0);
+        cv::Mat canvas(frame.rows, frame.cols * 2, frame.type(), cv::Scalar::all(0));
+        const cv::Rect roi(0, 0, frame.cols, frame.rows);
+        CV_Assert(cap.retrieve(canvas(roi)));
+        CV_Assert(cv::norm(snapshot, canvas(roi), cv::NORM_INF) == 0);
+
+        struct DelegatingAllocator final : cv::MatAllocator {
+            mutable int allocations = 0;
+            cv::UMatData* allocate(int dims, const int* sizes, int type, void* data, size_t* step,
+                                   cv::AccessFlag flags, cv::UMatUsageFlags usage) const override {
+                ++allocations;
+                return cv::Mat::getStdAllocator()->allocate(dims, sizes, type, data, step, flags, usage);
+            }
+            bool allocate(cv::UMatData* u, cv::AccessFlag flags, cv::UMatUsageFlags usage) const override {
+                return cv::Mat::getStdAllocator()->allocate(u, flags, usage);
+            }
+            void deallocate(cv::UMatData* u) const override {
+                cv::Mat::getStdAllocator()->deallocate(u);
+            }
+        } allocator;
+        cv::Mat custom;
+        custom.allocator = &allocator;
+        CV_Assert(cap.retrieve(custom));
+        CV_Assert(custom.allocator == &allocator && allocator.allocations == 1);
+        CV_Assert(cv::norm(snapshot, custom, cv::NORM_INF) == 0);
+        unsigned char* customAddress = custom.data;
+
+        cv::Mat held = frame;
+        CV_Assert(cap.read(frame));
+        CV_Assert(cap.retrieve(alias) && frame.data == alias.data);
+        CV_Assert(held.data != frame.data && cv::norm(snapshot, held, cv::NORM_INF) == 0);
+        CV_Assert(cap.retrieve(custom) && custom.data == customAddress);
+        CV_Assert(cv::norm(frame, custom, cv::NORM_INF) == 0);
+        cap.release();
+        CV_Assert(cv::norm(snapshot, held, cv::NORM_INF) == 0);
+        std::cout << "OutputArray storage, custom allocator, reused Mat: PASS\n";
+        return 0;
+    }
+    if (order == "retention") {
+        cv::VideoCapture cap(path, cv::CAP_AVFOUNDATION);
+        CV_Assert(cap.isOpened());
+        CV_Assert(cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('B','G','R','A')));
+        std::vector<cv::Mat> frames;
+        std::vector<cv::Mat> snapshots;
+        cv::Mat frame;
+        for (int i = 0; i < 64; ++i) {
+            CV_Assert(cap.read(frame));
+            frames.push_back(frame);
+            snapshots.push_back(frame.clone());
+        }
+        cap.release();
+        frame.release();
+        std::thread consumer([&] {
+            for (size_t i = 0; i < frames.size(); ++i) {
+                CV_Assert(cv::norm(frames[i], snapshots[i], cv::NORM_INF) == 0);
+                frames[i].release();
+            }
+        });
+        consumer.join();
+        std::cout << "64 retained frames, cross-thread release after capture close: PASS\n";
+        return 0;
+    }
     if (order == "umat") {
         cv::VideoCapture cap(path, cv::CAP_AVFOUNDATION);
         CV_Assert(cap.isOpened());
@@ -180,6 +254,17 @@ int main(int argc, char** argv) {
         whole.release();
         CV_Assert(cv::norm(snapshot(roi), cropped.getMat(cv::ACCESS_READ), cv::NORM_INF) == 0);
         std::cout << "UMat, ROI and lifetime: PASS\n";
+        if (cv::ocl::useOpenCL()) {
+            cv::UMat inverted;
+            cv::bitwise_not(cropped, inverted);
+            cv::ocl::finish();
+            cv::Mat expected;
+            cv::bitwise_not(snapshot(roi), expected);
+            CV_Assert(cv::norm(expected, inverted.getMat(cv::ACCESS_READ), cv::NORM_INF) == 0);
+            std::cout << "OpenCL enabled, UMat operation: PASS\n";
+        } else {
+            std::cout << "OpenCL runtime unavailable or disabled: NOT VERIFIED\n";
+        }
         return 0;
     }
     if (order == "writable") {

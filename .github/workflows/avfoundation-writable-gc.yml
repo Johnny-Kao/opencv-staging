@@ -1,14 +1,14 @@
-name: AVFoundation writable BGRA staging GC
+name: AVFoundation BGRA contract audit GC
 on:
   push:
-    branches: ['staging/30177-umat-rotation']
+    branches: ['staging/30177-contract-audit']
     paths: ['.github/workflows/avfoundation-writable-gc.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   native:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
           uname -m; sw_vers
           for variant in candidate previous base; do
             git -C "$variant" rev-parse HEAD
-            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST=core,imgproc,videoio,ts -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF
+            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST=core,imgproc,videoio,ts -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_OPENCL=ON -DWITH_IPP=OFF
             target=opencv_videoio
             if [ "$variant" = candidate ]; then target=opencv_test_videoio; fi
             cmake --build "/tmp/ocv-${variant}" --config Release --target "$target" -j 3
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
-          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v h264_videotoolbox -pix_fmt yuv420p /tmp/h264.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /tmp/h264.mp4
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v mjpeg -q:v 3 /tmp/mjpeg.mov
           for angle in 0 90 180 270; do
             ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i /tmp/h264.mp4 -map 0:v:0 -c copy "/tmp/rotation-${angle}.mp4"
@@ -63,11 +63,17 @@ jobs:
           for file in /tmp/h264.mp4 /tmp/mjpeg.mov; do
             /tmp/benchmark-candidate "$file" umat
             /tmp/benchmark-candidate "$file" writable
+            /tmp/benchmark-candidate "$file" contract
+            /tmp/benchmark-candidate "$file" retention
           done
           if /tmp/benchmark-previous /tmp/h264.mp4 umat > /tmp/umat-negative.log 2>&1; then
             echo "ERROR: previous head unexpectedly passed"; exit 1
           fi
           grep -F 'CVPixelBuffer allocator does not allocate' /tmp/umat-negative.log
+          if /tmp/benchmark-previous /tmp/h264.mp4 contract > /tmp/contract-negative.log 2>&1; then
+            echo "ERROR: previous head unexpectedly preserved destination storage"; exit 1
+          fi
+          grep -F 'caller-owned Mat must retain storage' /tmp/contract-negative.log
       - name: Native rotation and official regressions
         run: |
           set -euo pipefail
@@ -78,11 +84,11 @@ jobs:
           export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/extra/testdata"
           /tmp/ocv-candidate/bin/opencv_test_videoio --gtest_filter='videoio_avfoundation.bgra_*' | tee /tmp/official.log
           grep -F '[  PASSED  ] 3 tests.' /tmp/official.log
-      - name: Same-runner 1080p and 4K benchmarks
+      - name: Same-runner 1080p and 4K benchmarks (reused output Mat)
         run: |
           set -euo pipefail
           for size in 1920x1080 3840x2160; do
-            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v h264_videotoolbox -b:v 25M -pix_fmt yuv420p "/tmp/$size.mp4"
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v libx264 -preset ultrafast -b:v 25M -pix_fmt yuv420p "/tmp/$size.mp4"
             for trial in 1 2 3 4; do
               if (( trial % 2 == 1 )); then order='base previous candidate'; else order='candidate previous base'; fi
               for variant in $order; do
@@ -116,10 +122,12 @@ jobs:
       - name: Summarize evidence
         if: always()
         run: |
-          for f in /tmp/rotation-*.log /tmp/perf-*.txt /tmp/official.log /tmp/umat-negative.log; do
+          for f in /tmp/rotation-*.log /tmp/perf-*.txt /tmp/official.log /tmp/umat-negative.log /tmp/contract-negative.log; do
             if test -f "$f"; then
-              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
-              cat "$f" >> "$GITHUB_STEP_SUMMARY"
-              echo '~~~text' | cut -c1-3 >> "$GITHUB_STEP_SUMMARY"
+              {
+                echo '~~~text'
+                cat "$f"
+                echo '~~~'
+              } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
