@@ -551,6 +551,11 @@ TEST(videoio_avfoundation, bgra_output_preserves_pixels_and_lifetime)
 
     Mat heldFrame = firstRetrieve;
     Mat heldReference = firstRetrieve.clone();
+    const Rect roi(3, 5, 31, 17);
+    UMat heldUMat = heldFrame.getUMat(ACCESS_READ);
+    UMat heldROI = heldFrame(roi).getUMat(ACCESS_READ);
+    EXPECT_EQ(0.0, cv::norm(heldReference, heldUMat.getMat(ACCESS_READ), NORM_INF));
+    EXPECT_EQ(0.0, cv::norm(heldReference(roi), heldROI.getMat(ACCESS_READ), NORM_INF));
     ASSERT_TRUE(bgraCapture.read(bgraFrame));
     ASSERT_EQ(CV_8UC4, bgraFrame.type());
     EXPECT_EQ(0.0, cv::norm(heldFrame, heldReference, NORM_INF));
@@ -581,21 +586,28 @@ TEST(videoio_avfoundation, bgra_output_preserves_pixels_and_lifetime)
 
     bgraCapture.release();
     EXPECT_EQ(0.0, cv::norm(heldFrame, heldReference, NORM_INF));
+    firstRetrieve.release();
+    secondRetrieve.release();
+    thirdRetrieve.release();
+    heldFrame.release();
+    EXPECT_EQ(0.0, cv::norm(heldReference, heldUMat.getMat(ACCESS_READ), NORM_INF));
+    heldUMat.release();
+    EXPECT_EQ(0.0, cv::norm(heldReference(roi), heldROI.getMat(ACCESS_READ), NORM_INF));
     bgrCapture.release();
     remove(videoFile.c_str());
 }
 
-TEST(videoio_avfoundation, bgra_metadata_rotation)
+static void test_bgra_metadata_rotation(const char* filename, int expectedAngle, RotateFlags rotation)
 {
     if (!videoio_registry::hasBackend(CAP_AVFOUNDATION))
         throw SkipTestException("AVFoundation backend is not available");
 
-    const string videoFile = string(cvtest::TS::ptr()->get_data_path()) + "video/rotated_metadata.mp4";
+    const string videoFile = string(cvtest::TS::ptr()->get_data_path()) + "video/" + filename;
     VideoCapture cap(videoFile, CAP_AVFOUNDATION);
     ASSERT_TRUE(cap.isOpened());
     ASSERT_TRUE(cap.set(CAP_PROP_FOURCC, VideoWriter::fourcc('B', 'G', 'R', 'A')));
     const int angle = static_cast<int>(cap.get(CAP_PROP_ORIENTATION_META));
-    ASSERT_EQ(90, angle);
+    ASSERT_EQ(expectedAngle, (angle % 360 + 360) % 360);
     ASSERT_TRUE(cap.set(CAP_PROP_ORIENTATION_AUTO, false));
     ASSERT_TRUE(cap.grab());
     Mat raw, rawAgain;
@@ -606,14 +618,27 @@ TEST(videoio_avfoundation, bgra_metadata_rotation)
 
     ASSERT_TRUE(cap.set(CAP_PROP_ORIENTATION_AUTO, true));
     Mat expected, first, second;
-    cv::rotate(rawReference, expected, ROTATE_90_CLOCKWISE);
+    cv::rotate(rawReference, expected, rotation);
+    if (expectedAngle == 180)
+        ASSERT_GT(cv::norm(rawReference, expected, NORM_INF), 0.0);
     ASSERT_TRUE(cap.retrieve(first));
+    EXPECT_EQ(0.0, cv::norm(rawReference, raw, NORM_INF));
     ASSERT_TRUE(cap.retrieve(second));
     ASSERT_EQ(expected.size(), first.size());
     ASSERT_EQ(expected.size(), second.size());
     EXPECT_EQ(0.0, cv::norm(expected, first, NORM_INF));
     EXPECT_EQ(0.0, cv::norm(expected, second, NORM_INF));
     EXPECT_EQ(0.0, cv::norm(rawReference, raw, NORM_INF));
+}
+
+TEST(videoio_avfoundation, bgra_metadata_rotation)
+{
+    test_bgra_metadata_rotation("rotated_metadata.mp4", 90, ROTATE_90_CLOCKWISE);
+}
+
+TEST(videoio_avfoundation, bgra_metadata_rotation_180)
+{
+    test_bgra_metadata_rotation("rotated_metadata_180.mp4", 180, ROTATE_180);
 }
 #endif
 
