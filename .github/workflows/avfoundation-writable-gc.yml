@@ -1,0 +1,125 @@
+name: AVFoundation writable BGRA staging GC
+on:
+  push:
+    branches: ['staging/30177-umat-rotation']
+    paths: ['.github/workflows/avfoundation-writable-gc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: fb589f62aec8019f62def1042d658ba6d873cf7e
+          path: previous
+      - uses: actions/checkout@v4
+        with:
+          ref: 99eb7ceb8896ed5f5cdf2e9f9cf52132a2a8d5a0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: opencv/opencv_extra
+          ref: 8044e5099303044e14312b13557c0da98a379bee
+          path: extra
+          sparse-checkout: testdata/highgui/video/rotated_metadata.mp4
+          sparse-checkout-cone-mode: false
+      - name: Build identical Release configurations
+        run: |
+          set -euo pipefail
+          uname -m; sw_vers
+          for variant in candidate previous base; do
+            git -C "$variant" rev-parse HEAD
+            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST=core,imgproc,videoio,ts -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF
+            target=opencv_videoio
+            if [ "$variant" = candidate ]; then target=opencv_test_videoio; fi
+            cmake --build "/tmp/ocv-${variant}" --config Release --target "$target" -j 3
+            clang++ -std=c++17 -O3 -I"$variant/include" -I"/tmp/ocv-${variant}" -I"$variant/modules/core/include" -I"$variant/modules/imgproc/include" -I"$variant/modules/videoio/include" candidate/tools/research/avfoundation_30177_writable.cpp -L"/tmp/ocv-${variant}/lib" -lopencv_videoio -lopencv_imgproc -lopencv_core -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-rpath,"/tmp/ocv-${variant}/lib" -o "/tmp/benchmark-${variant}"
+          done
+      - name: Native decoder fixtures
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v h264_videotoolbox -pix_fmt yuv420p /tmp/h264.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v mjpeg -q:v 3 /tmp/mjpeg.mov
+          for angle in 0 90 180 270; do
+            ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i /tmp/h264.mp4 -map 0:v:0 -c copy "/tmp/rotation-${angle}.mp4"
+          done
+          cp /tmp/rotation-180.mp4 extra/testdata/highgui/video/rotated_metadata_180.mp4
+          ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1 extra/testdata/highgui/video/rotated_metadata_180.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencv-extra-rotation-180-fixture
+          path: extra/testdata/highgui/video/rotated_metadata_180.mp4
+      - name: Native UMat and previous-head negative control
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          for file in /tmp/h264.mp4 /tmp/mjpeg.mov; do
+            /tmp/benchmark-candidate "$file" umat
+            /tmp/benchmark-candidate "$file" writable
+          done
+          if /tmp/benchmark-previous /tmp/h264.mp4 umat > /tmp/umat-negative.log 2>&1; then
+            echo "ERROR: previous head unexpectedly passed"; exit 1
+          fi
+          grep -F 'CVPixelBuffer allocator does not allocate' /tmp/umat-negative.log
+      - name: Native rotation and official regressions
+        run: |
+          set -euo pipefail
+          for angle in 0 90 180 270; do
+            /tmp/benchmark-candidate "/tmp/rotation-${angle}.mp4" rotation | tee "/tmp/rotation-${angle}.log"
+          done
+          test "$(sort -u /tmp/rotation-*.log | grep -c '^rotation=')" = 4
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/extra/testdata"
+          /tmp/ocv-candidate/bin/opencv_test_videoio --gtest_filter='videoio_avfoundation.bgra_*' | tee /tmp/official.log
+          grep -F '[  PASSED  ] 3 tests.' /tmp/official.log
+      - name: Same-runner 1080p and 4K benchmarks
+        run: |
+          set -euo pipefail
+          for size in 1920x1080 3840x2160; do
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v h264_videotoolbox -b:v 25M -pix_fmt yuv420p "/tmp/$size.mp4"
+            for trial in 1 2 3 4; do
+              if (( trial % 2 == 1 )); then order='base previous candidate'; else order='candidate previous base'; fi
+              for variant in $order; do
+                echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgr"
+                "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgr-only
+                if [ "$variant" != base ]; then
+                  echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgra"
+                  "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgra-only
+                fi
+              done
+            done | tee "/tmp/perf-$size.txt"
+          done
+      - name: 180-degree clone mutation negative control
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("candidate/modules/videoio/src/cap_avfoundation_mac.mm")
+          s = p.read_text()
+          assert s.count("arr.assign(res.clone());") == 1
+          p.write_text(s.replace("arr.assign(res.clone());", "arr.assign(res);"))
+          PY
+          cmake --build /tmp/ocv-candidate --config Release --target opencv_test_videoio -j 3
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/extra/testdata"
+          if /tmp/ocv-candidate/bin/opencv_test_videoio --gtest_filter=videoio_avfoundation.bgra_metadata_rotation_180 > /tmp/rotation-mutation.log 2>&1; then
+            echo "ERROR: clone mutation unexpectedly passed"; exit 1
+          fi
+          grep -F 'cv::norm(rawReference, raw, NORM_INF)' /tmp/rotation-mutation.log
+          grep -F '[  FAILED  ] videoio_avfoundation.bgra_metadata_rotation_180' /tmp/rotation-mutation.log
+          git -C candidate restore modules/videoio/src/cap_avfoundation_mac.mm
+      - name: Summarize evidence
+        if: always()
+        run: |
+          for f in /tmp/rotation-*.log /tmp/perf-*.txt /tmp/official.log /tmp/umat-negative.log; do
+            if test -f "$f"; then
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~text' | cut -c1-3 >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
