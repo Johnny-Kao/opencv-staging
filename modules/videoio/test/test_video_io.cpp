@@ -528,6 +528,51 @@ TEST(videoio_avfoundation, bgra_output_preserves_pixels_and_lifetime)
     cvtColor(bgraFrame, converted, COLOR_BGRA2BGR);
     EXPECT_EQ(0.0, cv::norm(bgrFrame, converted, NORM_INF));
 
+    // Caller-selected storage must not be rebound by the zero-copy path.
+    Mat preallocated(frameSize, CV_8UC4);
+    uchar* preallocatedData = preallocated.data;
+    ASSERT_TRUE(bgraCapture.retrieve(preallocated));
+    EXPECT_EQ(preallocatedData, preallocated.data);
+    EXPECT_EQ(0.0, cv::norm(bgraFrame, preallocated, NORM_INF));
+
+    Mat canvas(frameSize.height, frameSize.width * 2, CV_8UC4, Scalar::all(0));
+    const Rect left(0, 0, frameSize.width, frameSize.height);
+    const Rect right(frameSize.width, 0, frameSize.width, frameSize.height);
+    Mat destination = canvas(left);
+    uchar* destinationData = destination.data;
+    ASSERT_TRUE(bgraCapture.retrieve(destination));
+    EXPECT_EQ(destinationData, destination.data);
+    EXPECT_EQ(0.0, cv::norm(bgraFrame, canvas(left), NORM_INF));
+    EXPECT_EQ(0, cv::countNonZero(canvas(right).reshape(1)));
+    ASSERT_TRUE(bgraCapture.retrieve(canvas(right)));
+    EXPECT_EQ(0.0, cv::norm(bgraFrame, canvas(right), NORM_INF));
+
+    Mat_<Vec4b> typed(frameSize);
+    uchar* typedData = typed.data;
+    ASSERT_TRUE(bgraCapture.retrieve(typed));
+    EXPECT_EQ(typedData, typed.data);
+    EXPECT_EQ(0.0, cv::norm(bgraFrame, typed, NORM_INF));
+    Mat_<Vec<unsigned short, 4> > typed16(frameSize);
+    Mat expected16;
+    bgraFrame.convertTo(expected16, CV_16U);
+    ASSERT_TRUE(bgraCapture.retrieve(typed16));
+    EXPECT_EQ(CV_16UC4, typed16.type());
+    EXPECT_EQ(0.0, cv::norm(expected16, typed16, NORM_INF));
+
+    // An externally owned, padded destination must also retain its address.
+    const size_t stride = static_cast<size_t>(frameSize.width) * 4 + 32;
+    std::vector<uchar> external(stride * frameSize.height, 0xA5);
+    Mat externalMat(frameSize, CV_8UC4, external.data(), stride);
+    ASSERT_TRUE(bgraCapture.retrieve(externalMat));
+    EXPECT_EQ(external.data(), externalMat.data);
+    EXPECT_EQ(0.0, cv::norm(bgraFrame, externalMat, NORM_INF));
+    for (int y = 0; y < frameSize.height; ++y)
+        for (size_t x = frameSize.width * 4; x < stride; ++x)
+            ASSERT_EQ(0xA5, external[y * stride + x]);
+
+    Mat previousFrame = bgraFrame;
+    Mat previousReference = previousFrame.clone();
+
     // A second retrieve after one grab must return the same BGRA frame.
     ASSERT_TRUE(bgraCapture.grab());
     Mat firstRetrieve, secondRetrieve;
@@ -558,6 +603,11 @@ TEST(videoio_avfoundation, bgra_output_preserves_pixels_and_lifetime)
     EXPECT_EQ(0.0, cv::norm(heldReference(roi), heldROI.getMat(ACCESS_READ), NORM_INF));
     ASSERT_TRUE(bgraCapture.read(bgraFrame));
     ASSERT_EQ(CV_8UC4, bgraFrame.type());
+    EXPECT_NE(previousFrame.data, bgraFrame.data);
+    EXPECT_EQ(0.0, cv::norm(previousFrame, previousReference, NORM_INF));
+    Mat currentAlias;
+    ASSERT_TRUE(bgraCapture.retrieve(currentAlias));
+    EXPECT_EQ(bgraFrame.data, currentAlias.data);
     EXPECT_EQ(0.0, cv::norm(heldFrame, heldReference, NORM_INF));
 
     // Compare the next frame against an independent, unmodified decoder.
@@ -629,6 +679,21 @@ static void test_bgra_metadata_rotation(const char* filename, int expectedAngle,
     EXPECT_EQ(0.0, cv::norm(expected, first, NORM_INF));
     EXPECT_EQ(0.0, cv::norm(expected, second, NORM_INF));
     EXPECT_EQ(0.0, cv::norm(rawReference, raw, NORM_INF));
+
+    // A destination from a previous unrotated retrieve must detach before
+    // rotation. A caller-owned destination must keep normal copy semantics.
+    ASSERT_TRUE(cap.retrieve(rawAgain));
+    EXPECT_EQ(0.0, cv::norm(expected, rawAgain, NORM_INF));
+    EXPECT_EQ(0.0, cv::norm(rawReference, raw, NORM_INF));
+    if (expectedAngle == 180)
+    {
+        Mat preallocated(expected.size(), expected.type());
+        uchar* address = preallocated.data;
+        ASSERT_TRUE(cap.retrieve(preallocated));
+        EXPECT_EQ(address, preallocated.data);
+        EXPECT_EQ(0.0, cv::norm(expected, preallocated, NORM_INF));
+        EXPECT_EQ(0.0, cv::norm(rawReference, raw, NORM_INF));
+    }
 }
 
 TEST(videoio_avfoundation, bgra_metadata_rotation)
