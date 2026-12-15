@@ -7,7 +7,47 @@ on:
 permissions:
   contents: read
 jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Generate and verify decoder fixtures
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          mkdir -p fixtures
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p fixtures/h264.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v mjpeg -q:v 3 fixtures/mjpeg.mov
+          for angle in 0 90 180 270; do
+            ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i fixtures/h264.mp4 -map 0:v:0 -c copy "fixtures/rotation-${angle}.mp4"
+            actual=$(ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1 "fixtures/rotation-${angle}.mp4")
+            actual=${actual:-0}
+            test "$(( (actual % 360 + 360) % 360 ))" = "$angle"
+          done
+          for size in 1920x1080 3840x2160; do
+            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v libx264 -preset ultrafast -b:v 25M -pix_fmt yuv420p "fixtures/$size.mp4"
+          done
+          for file in fixtures/*.mp4 fixtures/*.mov; do
+            frames=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nw=1:nk=1 "$file")
+            case "$file" in
+              *1920x1080*|*3840x2160*) test "$frames" = 750 ;;
+              *) test "$frames" = 90 ;;
+            esac
+            printf '%s: %s frames\n' "$file" "$frames"
+          done
+          (cd fixtures && sha256sum -- *.mp4 *.mov > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avfoundation-decoder-fixtures
+          path: fixtures/
+          if-no-files-found: error
+          compression-level: 0
   native:
+    needs: fixtures
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
@@ -29,6 +69,16 @@ jobs:
           path: extra
           sparse-checkout: testdata/highgui/video/rotated_metadata.mp4
           sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: avfoundation-decoder-fixtures
+          path: fixtures
+      - name: Verify and stage decoder fixtures
+        run: |
+          set -euo pipefail
+          (cd fixtures && shasum -a 256 -c SHA256SUMS)
+          cp fixtures/*.mp4 fixtures/*.mov /tmp/
+          cp /tmp/rotation-180.mp4 extra/testdata/highgui/video/rotated_metadata_180.mp4
       - name: Build identical Release configurations
         run: |
           set -euo pipefail
@@ -41,17 +91,6 @@ jobs:
             cmake --build "/tmp/ocv-${variant}" --config Release --target "$target" -j 3
             clang++ -std=c++17 -O3 -I"$variant/include" -I"/tmp/ocv-${variant}" -I"$variant/modules/core/include" -I"$variant/modules/imgproc/include" -I"$variant/modules/videoio/include" candidate/tools/research/avfoundation_30177_writable.cpp -L"/tmp/ocv-${variant}/lib" -lopencv_videoio -lopencv_imgproc -lopencv_core -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-rpath,"/tmp/ocv-${variant}/lib" -o "/tmp/benchmark-${variant}"
           done
-      - name: Native decoder fixtures
-        run: |
-          set -euo pipefail
-          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
-          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p /tmp/h264.mp4
-          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x480:rate=30 -t 3 -c:v mjpeg -q:v 3 /tmp/mjpeg.mov
-          for angle in 0 90 180 270; do
-            ffmpeg -hide_banner -loglevel error -y -display_rotation "$angle" -i /tmp/h264.mp4 -map 0:v:0 -c copy "/tmp/rotation-${angle}.mp4"
-          done
-          cp /tmp/rotation-180.mp4 extra/testdata/highgui/video/rotated_metadata_180.mp4
-          ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1 extra/testdata/highgui/video/rotated_metadata_180.mp4
       - uses: actions/upload-artifact@v4
         with:
           name: opencv-extra-rotation-180-fixture
@@ -88,7 +127,6 @@ jobs:
         run: |
           set -euo pipefail
           for size in 1920x1080 3840x2160; do
-            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size:rate=30" -t 25 -c:v libx264 -preset ultrafast -b:v 25M -pix_fmt yuv420p "/tmp/$size.mp4"
             for trial in 1 2 3 4; do
               if (( trial % 2 == 1 )); then order='base previous candidate'; else order='candidate previous base'; fi
               for variant in $order; do
