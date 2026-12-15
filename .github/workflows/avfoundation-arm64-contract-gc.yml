@@ -1,0 +1,159 @@
+name: AVFoundation ARM64 and Python contract GC
+on:
+  push:
+    branches: ['staging/30177-contract-audit']
+    paths: ['.github/workflows/avfoundation-arm64-contract-gc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: fb589f62aec8019f62def1042d658ba6d873cf7e
+          path: previous
+      - uses: actions/checkout@v4
+        with:
+          ref: 99eb7ceb8896ed5f5cdf2e9f9cf52132a2a8d5a0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: opencv/opencv_extra
+          ref: 8044e5099303044e14312b13557c0da98a379bee
+          path: extra
+          sparse-checkout: testdata/highgui/video/rotated_metadata.mp4
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: avfoundation-decoder-fixtures
+          path: fixtures
+          run-id: 49443695865
+          github-token: ${{ github.token }}
+      - name: Verify and stage decoder fixtures
+        run: |
+          set -euo pipefail
+          (cd fixtures && shasum -a 256 -c SHA256SUMS)
+          cp fixtures/*.mp4 fixtures/*.mov /tmp/
+          cp /tmp/rotation-180.mp4 extra/testdata/highgui/video/rotated_metadata_180.mp4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Prepare Python bindings
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6
+          python -c 'import platform, numpy; assert platform.machine() == "arm64"; print(numpy.__version__)'
+      - name: Build identical Release configurations
+        run: |
+          set -euo pipefail
+          uname -m; sw_vers
+          test "$(uname -m)" = arm64
+          for variant in candidate previous base; do
+            git -C "$variant" rev-parse HEAD
+            modules=core,imgproc,videoio,ts
+            python_bindings=OFF
+            if [ "$variant" != base ]; then modules="$modules,python3"; python_bindings=ON; fi
+            cmake -S "$variant" -B "/tmp/ocv-${variant}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_LIST="$modules" -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3="$python_bindings" -DPYTHON3_EXECUTABLE="$(command -v python)" -DPYTHON_DEFAULT_EXECUTABLE="$(command -v python)" -DWITH_OPENCL=ON -DWITH_IPP=OFF
+            target=opencv_videoio
+            if [ "$variant" = candidate ]; then target=opencv_test_videoio; fi
+            cmake --build "/tmp/ocv-${variant}" --config Release --target "$target" -j 3
+            if [ "$python_bindings" = ON ]; then
+              cmake --build "/tmp/ocv-${variant}" --config Release --target opencv_python3 -j 3
+            fi
+            clang++ -std=c++17 -O3 -I"$variant/include" -I"/tmp/ocv-${variant}" -I"$variant/modules/core/include" -I"$variant/modules/imgproc/include" -I"$variant/modules/videoio/include" candidate/tools/research/avfoundation_30177_writable.cpp -L"/tmp/ocv-${variant}/lib" -lopencv_videoio -lopencv_imgproc -lopencv_core -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-rpath,"/tmp/ocv-${variant}/lib" -o "/tmp/benchmark-${variant}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencv-extra-rotation-180-fixture
+          path: extra/testdata/highgui/video/rotated_metadata_180.mp4
+      - name: Native UMat and previous-head negative control
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          for file in /tmp/h264.mp4 /tmp/mjpeg.mov; do
+            /tmp/benchmark-candidate "$file" umat
+            /tmp/benchmark-candidate "$file" writable
+            /tmp/benchmark-candidate "$file" contract
+            /tmp/benchmark-candidate "$file" retention
+          done
+          if /tmp/benchmark-previous /tmp/h264.mp4 umat > /tmp/umat-negative.log 2>&1; then
+            echo "ERROR: previous head unexpectedly passed"; exit 1
+          fi
+          grep -F 'CVPixelBuffer allocator does not allocate' /tmp/umat-negative.log
+          if /tmp/benchmark-previous /tmp/h264.mp4 contract > /tmp/contract-negative.log 2>&1; then
+            echo "ERROR: previous head unexpectedly preserved destination storage"; exit 1
+          fi
+          grep -F 'caller-owned Mat must retain storage' /tmp/contract-negative.log
+      - name: Native rotation and official regressions
+        run: |
+          set -euo pipefail
+          for angle in 0 90 180 270; do
+            /tmp/benchmark-candidate "/tmp/rotation-${angle}.mp4" rotation | tee "/tmp/rotation-${angle}.log"
+          done
+          test "$(sort -u /tmp/rotation-*.log | grep -c '^rotation=')" = 4
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/extra/testdata"
+          /tmp/ocv-candidate/bin/opencv_test_videoio --gtest_filter='videoio_avfoundation.bgra_*' | tee /tmp/official.log
+          grep -F '[  PASSED  ] 3 tests.' /tmp/official.log
+      - name: Python NumPy output contract and negative control
+        run: |
+          set -euo pipefail
+          script=candidate/tools/research/avfoundation_30177_python_contract.py
+          OPENCV_CONTRACT_BUILD=/tmp/ocv-candidate PYTHONPATH=/tmp/ocv-candidate/python_loader python "$script" /tmp/h264.mp4 /tmp/mjpeg.mov | tee /tmp/python-contract.log
+          if OPENCV_CONTRACT_BUILD=/tmp/ocv-previous PYTHONPATH=/tmp/ocv-previous/python_loader python "$script" /tmp/h264.mp4 > /tmp/python-negative.log 2>&1; then
+            echo "ERROR: previous head unexpectedly passed Python output contract"; exit 1
+          fi
+          grep -F 'AssertionError: caller-owned NumPy storage was replaced' /tmp/python-negative.log
+      - name: Same-runner 1080p and 4K benchmarks (reused output Mat)
+        run: |
+          set -euo pipefail
+          for size in 1920x1080 3840x2160; do
+            for trial in 1 2 3 4; do
+              if (( trial % 2 == 1 )); then order='base previous candidate'; else order='candidate previous base'; fi
+              for variant in $order; do
+                echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgr"
+                "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgr-only
+                if [ "$variant" != base ]; then
+                  echo "SIZE=$size TRIAL=$trial VARIANT=$variant MODE=bgra"
+                  "/tmp/benchmark-$variant" "/tmp/$size.mp4" bgra-only
+                fi
+              done
+            done | tee "/tmp/perf-$size.txt"
+          done
+      - name: 180-degree clone mutation negative control
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("candidate/modules/videoio/src/cap_avfoundation_mac.mm")
+          s = p.read_text()
+          assert s.count("arr.assign(res.clone());") == 1
+          p.write_text(s.replace("arr.assign(res.clone());", "arr.assign(res);"))
+          PY
+          cmake --build /tmp/ocv-candidate --config Release --target opencv_test_videoio -j 3
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/extra/testdata"
+          if /tmp/ocv-candidate/bin/opencv_test_videoio --gtest_filter=videoio_avfoundation.bgra_metadata_rotation_180 > /tmp/rotation-mutation.log 2>&1; then
+            echo "ERROR: clone mutation unexpectedly passed"; exit 1
+          fi
+          grep -F 'cv::norm(rawReference, raw, NORM_INF)' /tmp/rotation-mutation.log
+          grep -F '[  FAILED  ] videoio_avfoundation.bgra_metadata_rotation_180' /tmp/rotation-mutation.log
+          git -C candidate restore modules/videoio/src/cap_avfoundation_mac.mm
+      - name: Summarize evidence
+        if: always()
+        run: |
+          for f in /tmp/rotation-*.log /tmp/perf-*.txt /tmp/official.log /tmp/umat-negative.log /tmp/contract-negative.log /tmp/python-contract.log /tmp/python-negative.log; do
+            if test -f "$f"; then
+              {
+                echo '~~~text'
+                cat "$f"
+                echo '~~~'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
