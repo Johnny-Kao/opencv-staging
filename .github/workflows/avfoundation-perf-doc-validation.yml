@@ -1,0 +1,85 @@
+name: AVFoundation perf and documentation review validation
+on:
+  push:
+    branches: ['ci/30177-perf-doc-validation']
+    paths: ['.github/workflows/avfoundation-perf-doc-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 16ced2b18e75fcef0f2fee98a5f676849059c700
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact review candidate and allowlist
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "16ced2b18e75fcef0f2fee98a5f676849059c700"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(git rev-list --count ab014d193e2b91d32b554a9087b3a0b0b26739ed..HEAD)" = 2
+          git diff --check ab014d193e2b91d32b554a9087b3a0b0b26739ed HEAD
+          test "$(git diff --name-only ab014d193e2b91d32b554a9087b3a0b0b26739ed HEAD | sort)" = "$(printf '%s\n' modules/videoio/doc/videoio_overview.markdown modules/videoio/perf/perf_input.cpp | sort)"
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/opencv_extra
+          ref: 8f1533d0e29ca8053bbd73be2e280ccdcdd0a685
+          path: extra
+          sparse-checkout: |
+            testdata/highgui/video/big_buck_bunny.mov
+            testdata/highgui/video/rotated_metadata.mp4
+            testdata/highgui/video/rotated_metadata_180.mp4
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Configure and build native project test targets
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LIST=core,imgproc,imgcodecs,videoio,ts -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_IPP=OFF -DWITH_FFMPEG=OFF -DWITH_OPENCL=OFF -DWITH_KLEIDICV=OFF
+          cmake --build build --config Release --target opencv_perf_videoio opencv_test_videoio -j 3
+      - name: Run new official BGR3 and BGRA perf cases
+        env:
+          OPENCV_TEST_DATA_PATH: ${{ github.workspace }}/extra/testdata
+        run: |
+          set -euo pipefail
+          ./build/bin/opencv_perf_videoio --gtest_filter='*VideoCapture_AVFoundation*' --perf_min_samples=20 --perf_force_samples=50 | tee perf.log
+          grep -F '[  PASSED  ] 2 tests.' perf.log
+          if grep -F '[  SKIPPED ]' perf.log; then exit 1; fi
+          cat perf.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify existing BGRA regressions
+        env:
+          OPENCV_TEST_DATA_PATH: ${{ github.workspace }}/extra/testdata
+        run: |
+          set -euo pipefail
+          ./build/bin/opencv_test_videoio --gtest_filter='videoio_avfoundation.bgra_*' | tee accuracy.log
+          grep -F '[  PASSED  ] 3 tests.' accuracy.log
+          cat accuracy.log >> "$GITHUB_STEP_SUMMARY"
+  linux-compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 16ced2b18e75fcef0f2fee98a5f676849059c700
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build perf target without AVFoundation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "16ced2b18e75fcef0f2fee98a5f676849059c700"
+          git diff --check ab014d193e2b91d32b554a9087b3a0b0b26739ed HEAD
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_LIST=core,imgproc,imgcodecs,videoio,ts -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF -DWITH_IPP=OFF -DWITH_FFMPEG=OFF -DWITH_OPENCL=OFF -DWITH_KLEIDICV=OFF
+          cmake --build build --config Release --target opencv_perf_videoio -j 3
+          ./build/bin/opencv_perf_videoio --gtest_list_tests | tee tests.log
+          if grep -F 'VideoCapture_AVFoundation' tests.log; then exit 1; fi
